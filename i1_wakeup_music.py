@@ -462,7 +462,7 @@ class WakeupMusic(hass.Hass):
     def get_today_schedule(self, now: datetime = None) -> Optional[Dict]:
         """Get today's schedule times as datetime objects"""
         if now is None:
-            now = datetime.now()
+            now = self.get_now()
 
         dayname = now.strftime("%A").lower()
         day_config = self.days.get(dayname, {})
@@ -496,7 +496,7 @@ class WakeupMusic(hass.Hass):
         if self.calendar_exception_cached:
             return
 
-        now = datetime.now()
+        now = self.get_now()
         schedule = self.get_today_schedule(now)
         if not schedule:
             return
@@ -1168,7 +1168,7 @@ class WakeupMusic(hass.Hass):
     def _schedule_playback_stop(self, turnoff_time=None):
         """Schedule playback to stop after play_duration seconds or at turnoff_time."""
         try:
-            now = datetime.now()
+            now = self.get_now()
             fadeout_duration = 60  # 1 minute fade-out
             fadeout_steps = 15
 
