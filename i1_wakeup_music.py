@@ -15,148 +15,192 @@ class WakeupMusic(hass.Hass):
     music service playback.
     """
 
-    def initialize(self):
-        """Initialize the WakeupMusic app and set up scheduling."""
+    WEEKDAYS = frozenset({"monday", "tuesday", "wednesday", "thursday",
+                          "friday", "saturday", "sunday"})
+
+    def _num(self, key, default, cast):
+        """Guarded cast (T-24/F7): a YAML typo raises a ValueError that names
+        the key, instead of detonating inside a blanket except into a
+        loaded-but-inert app."""
+        raw = self.args.get(key, default)
         try:
-            self.log("Initializing WakeupMusic app", level="INFO")
+            return cast(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"{key!r} must be a number, got {raw!r} "
+                             f"({type(raw).__name__})") from None
 
-            # Validate required configuration early
-            if not self.args.get("days") or not self.args.get("media_players"):
-                self.log("Error: 'days' and 'media_players' parameters are required", level="ERROR")
-                return
+    def initialize(self):
+        """Initialize the WakeupMusic app and set up scheduling.
 
-            # Read configuration parameters
-            self.days = self.args.get("days", {})
-            self.media_players = self._get_config_list("media_players", [])
-            self.music_source = self.args.get("music_source", "")
-            self.initial_volume = float(self.args.get("initial_volume", 0.1))
-            self.target_volume = float(self.args.get("target_volume", 0.5))
-            self.ramp_duration = int(self.args.get("ramp_duration", 300))
-            self.ramp_steps = int(self.args.get("ramp_steps", 10))
-            self.play_duration = int(self.args.get("play_duration", 1500))
-            self.cal_name = self.args.get("calendar")
-            self.calendar_exception_cached = False
-            self.active_timer = None
+        T-24 (S10-01): config errors RAISE (policy D1). The old code had nine
+        checks that each logged ERROR and returned -- AppDaemon then marked
+        the app started and the admin console showed idle: a healthy-looking
+        corpse, exactly the failure D1 exists to prevent. A raise is a failed
+        app, which the watchdog reports to a phone.
+        """
+        # State tracking FIRST (T-24/F6): these existed only after every
+        # validation return, so a bailed app raised AttributeError inside its
+        # own terminate(). Now no exit path leaves them unset.
+        self.is_playing = False
+        self.current_volume_handle = None
+        self.stop_playback_handle = None
+        self.fadeout_volume_handle = None
+        self.error_state = False
+        self.active_media_players = []
+        self.ma_player_cache = {}
+        self.original_volumes = {}
+        self.calendar_exception_cached = False
+        self.active_timer = None
 
-            # Music Assistant configuration parameters
-            self.use_music_assistant = self.args.get("use_music_assistant", None)
-            self.music_assistant_config_entry_id = self.args.get("music_assistant_config_entry_id", None)
-            self.enqueue = self.args.get("enqueue", "replace")
-            self.radio_mode = bool(self.args.get("radio_mode", False))
-            self.media_type = self.args.get("media_type", None)
+        self.log("Initializing WakeupMusic app", level="INFO")
 
-            # Validate Music Assistant configuration
-            if self.enqueue not in ["play", "replace", "next", "replace_next", "add"]:
-                self.log(f"Invalid enqueue value: {self.enqueue}. Using default 'replace'", level="WARNING")
-                self.enqueue = "replace"
+        self.days = self.args.get("days")
+        self.media_players = self._get_config_list("media_players", [])
+        if not isinstance(self.days, dict) or not self.days:
+            raise ValueError(f"'days' must be a non-empty dict of weekday "
+                             f"configs, got {self.days!r}")
+        if not self.media_players:
+            raise ValueError("'media_players' must be a non-empty list")
 
-            # Validate configuration
-            if not self.media_players:
-                self.log("No media players configured", level="ERROR")
-                return
+        # Schedule shape (T-24/F8): parsed and checked here, so nothing
+        # parses config at 06:40 on a school morning. This app's parser is
+        # a two-part split -- "06:20:00" does NOT work, and an unquoted
+        # 6:40 in YAML is the integer 400 (1.1 sexagesimal).
+        for day, cfg in self.days.items():
+            if day not in self.WEEKDAYS:
+                raise ValueError(f"day key {day!r} is not a lowercase "
+                                 f"weekday name")
+            if not isinstance(cfg, dict):
+                raise ValueError(f"{day}: config must be a dict, got {cfg!r}")
+            if not cfg.get("active", False):
+                continue
+            missing = [k for k in ("start", "turnoff") if k not in cfg]
+            if missing:
+                raise ValueError(f"{day}: active day is missing {missing}")
+            parsed = {}
+            for key in ("start", "turnoff"):
+                v = cfg[key]
+                if not isinstance(v, str):
+                    raise ValueError(
+                        f"{day}: {key} must be a quoted \"H:MM\" string, got "
+                        f"{v!r} ({type(v).__name__}) -- an unquoted 6:40 in "
+                        f"YAML is the integer 400")
+                parts = v.split(":")
+                if len(parts) != 2 or not all(x.isdigit() for x in parts):
+                    raise ValueError(
+                        f"{day}: {key} must be H:MM or HH:MM (this app does "
+                        f"not accept seconds), got {v!r}")
+                h, m = int(parts[0]), int(parts[1])
+                if not (0 <= h < 24 and 0 <= m < 60):
+                    raise ValueError(f"{day}: {key} {v!r} is out of range")
+                parsed[key] = h * 60 + m
+            if parsed["turnoff"] <= parsed["start"]:
+                raise ValueError(
+                    f"{day}: turnoff ({cfg['turnoff']}) must be after start "
+                    f"({cfg['start']}) -- out of order, no stop timer is "
+                    f"ever created and the music plays on")
 
-            if not self.music_source:
-                self.log("No music source configured", level="ERROR")
-                return
+        self.music_source = self.args.get("music_source", "")
+        self.initial_volume = self._num("initial_volume", 0.1, float)
+        self.target_volume = self._num("target_volume", 0.5, float)
+        self.ramp_duration = self._num("ramp_duration", 300, int)
+        self.ramp_steps = self._num("ramp_steps", 10, int)
+        self.play_duration = self._num("play_duration", 1500, int)
+        self.cal_name = self.args.get("calendar")
 
-            # Detect and log music source type
-            if self._is_youtube_music_url(self.music_source):
-                self.log("YouTube Music source detected", level="INFO")
-                # Check authentication status for YouTube Music media players
-                for media_player in self.media_players:
-                    self._check_youtube_music_authentication(media_player)
-            elif self.music_source.startswith("spotify:") or self.music_source.startswith("spotify://") or "open.spotify.com" in self.music_source:
-                self.log("Spotify source detected", level="INFO")
-            elif self.music_source.startswith("http://") or self.music_source.startswith("https://"):
-                self.log("URL-based source detected", level="INFO")
-            elif self.music_source.startswith("library://"):
-                self.log("Local library source detected", level="INFO")
 
-            # Validate volume values
-            if not (0.0 <= self.initial_volume <= 1.0):
-                self.log(f"Invalid initial_volume: {self.initial_volume}. Must be between 0.0 and 1.0", level="ERROR")
-                return
+        # Music Assistant configuration parameters
+        self.use_music_assistant = self.args.get("use_music_assistant", None)
+        self.music_assistant_config_entry_id = self.args.get("music_assistant_config_entry_id", None)
+        self.enqueue = self.args.get("enqueue", "replace")
+        self.radio_mode = bool(self.args.get("radio_mode", False))
+        self.media_type = self.args.get("media_type", None)
 
-            if not (0.0 <= self.target_volume <= 1.0):
-                self.log(f"Invalid target_volume: {self.target_volume}. Must be between 0.0 and 1.0", level="ERROR")
-                return
+        # Validate Music Assistant configuration (T-24: an invalid
+        # value used to be silently coerced to "replace")
+        if self.enqueue not in ["play", "replace", "next", "replace_next", "add"]:
+            raise ValueError(f"'enqueue' must be one of play/replace/"
+                             f"next/replace_next/add, got {self.enqueue!r}")
 
-            if self.initial_volume > self.target_volume:
-                msg = (f"initial_volume ({self.initial_volume}) must be <= "
-                       f"target_volume ({self.target_volume})")
-                self.log(msg, level="ERROR")
-                return
+        if not self.music_source:
+            raise ValueError("'music_source' must be non-empty")
 
-            # Validate ramp parameters
-            if self.ramp_duration <= 0:
-                self.log(f"Invalid ramp_duration: {self.ramp_duration}. Must be > 0", level="ERROR")
-                return
-
-            if self.ramp_steps <= 0:
-                self.log(f"Invalid ramp_steps: {self.ramp_steps}. Must be > 0", level="ERROR")
-                return
-
-            # Validate play duration
-            if self.play_duration < 0:
-                self.log(f"Invalid play_duration: {self.play_duration}. Must be >= 0", level="ERROR")
-                return
-
-            # Validate entities exist
-            self._validate_entities()
-
-            # Initialize state tracking
-            self.is_playing = False
-            self.current_volume_handle = None
-            self.stop_playback_handle = None
-            self.fadeout_volume_handle = None
-            self.error_state = False
-            self.active_media_players = []
-            self.ma_player_cache = {}
-            self.original_volumes = {}
-
-            # Detect Music Assistant players and log player types
-            ma_players = []
-            standard_players = []
+        # Detect and log music source type
+        if self._is_youtube_music_url(self.music_source):
+            self.log("YouTube Music source detected", level="INFO")
+            # Check authentication status for YouTube Music media players
             for media_player in self.media_players:
-                is_ma = self._is_music_assistant_player(media_player)
-                if is_ma:
-                    ma_players.append(media_player)
-                    # Verify it's actually a MASS entity by checking attributes
-                    try:
-                        entity_state = self.get_state(media_player, attribute="all")
-                        if entity_state and isinstance(entity_state, dict):
-                            attrs = entity_state.get("attributes", {})
-                            platform = attrs.get("platform", "")
-                            if platform != "music_assistant":
-                                self.log(f"WARNING: {media_player} is detected as MASS player but platform is '{platform}'. "
-                                       f"Ensure you're using the MASS entity (e.g., {media_player}_mass), not the hardware entity.",
-                                       level="WARNING")
-                    except Exception:
-                        pass
-                else:
-                    standard_players.append(media_player)
+                self._check_youtube_music_authentication(media_player)
+        elif self.music_source.startswith("spotify:") or self.music_source.startswith("spotify://") or "open.spotify.com" in self.music_source:
+            self.log("Spotify source detected", level="INFO")
+        elif self.music_source.startswith("http://") or self.music_source.startswith("https://"):
+            self.log("URL-based source detected", level="INFO")
+        elif self.music_source.startswith("library://"):
+            self.log("Local library source detected", level="INFO")
 
-            if ma_players:
-                self.log(f"Detected Music Assistant players: {ma_players}", level="INFO")
-            if standard_players:
-                self.log(f"Detected standard media players: {standard_players}", level="INFO")
+        # Volume / ramp / duration ranges (T-24: raises, not returns)
+        if not (0.0 <= self.initial_volume <= 1.0):
+            raise ValueError(f"'initial_volume' must be in 0.0..1.0, "
+                             f"got {self.initial_volume}")
+        if not (0.0 <= self.target_volume <= 1.0):
+            raise ValueError(f"'target_volume' must be in 0.0..1.0, "
+                             f"got {self.target_volume}")
+        if self.initial_volume > self.target_volume:
+            raise ValueError(f"initial_volume ({self.initial_volume}) "
+                             f"must be <= target_volume "
+                             f"({self.target_volume})")
+        if self.ramp_duration <= 0:
+            raise ValueError(f"'ramp_duration' must be > 0, "
+                             f"got {self.ramp_duration}")
+        if self.ramp_steps <= 0:
+            raise ValueError(f"'ramp_steps' must be > 0, "
+                             f"got {self.ramp_steps}")
+        if self.play_duration < 0:
+            raise ValueError(f"'play_duration' must be >= 0, "
+                             f"got {self.play_duration}")
 
-            # Auto-detect use_music_assistant if not explicitly set
-            if self.use_music_assistant is None:
-                self.use_music_assistant = len(ma_players) > 0
-                if self.use_music_assistant:
-                    self.log("Auto-detected Music Assistant usage based on player types", level="INFO")
+        # Validate entities exist
+        self._validate_entities()
 
-            # Set up scheduling
-            self.log("WakeupMusic app initialized successfully", level="INFO")
-            self.run_in(self.setup_day_schedule, 0)
-            if self.cal_name:
-                self.run_daily(self.check_calendar_exception, "03:30:00")
+        # Detect Music Assistant players and log player types
+        ma_players = []
+        standard_players = []
+        for media_player in self.media_players:
+            is_ma = self._is_music_assistant_player(media_player)
+            if is_ma:
+                ma_players.append(media_player)
+                # Verify it's actually a MASS entity by checking attributes
+                try:
+                    entity_state = self.get_state(media_player, attribute="all")
+                    if entity_state and isinstance(entity_state, dict):
+                        attrs = entity_state.get("attributes", {})
+                        platform = attrs.get("platform", "")
+                        if platform != "music_assistant":
+                            self.log(f"WARNING: {media_player} is detected as MASS player but platform is '{platform}'. "
+                                   f"Ensure you're using the MASS entity (e.g., {media_player}_mass), not the hardware entity.",
+                                   level="WARNING")
+                except Exception:
+                    pass
+            else:
+                standard_players.append(media_player)
 
-        except Exception as e:
-            error_line = traceback.extract_tb(e.__traceback__)[-1].lineno
-            self.log(f"Error during initialization at line {error_line}: {str(e)}", level="ERROR")
-            self.log(traceback.format_exc(), level="ERROR")
+        if ma_players:
+            self.log(f"Detected Music Assistant players: {ma_players}", level="INFO")
+        if standard_players:
+            self.log(f"Detected standard media players: {standard_players}", level="INFO")
+
+        # Auto-detect use_music_assistant if not explicitly set
+        if self.use_music_assistant is None:
+            self.use_music_assistant = len(ma_players) > 0
+            if self.use_music_assistant:
+                self.log("Auto-detected Music Assistant usage based on player types", level="INFO")
+
+        # Set up scheduling
+        self.log("WakeupMusic app initialized successfully", level="INFO")
+        self.run_in(self.setup_day_schedule, 0)
+        if self.cal_name:
+            self.run_daily(self.check_calendar_exception, "03:30:00")
+
 
     def _get_config_list(self, key, default):
         """Get configuration parameter as list, handling both list and string inputs."""
