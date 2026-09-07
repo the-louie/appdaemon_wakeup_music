@@ -2,6 +2,8 @@ import appdaemon.plugins.hass.hassapi as hass
 import traceback
 import json
 import time
+
+import ha_states
 from datetime import datetime
 from typing import Dict, Optional
 
@@ -483,6 +485,25 @@ class WakeupMusic(hass.Hass):
             self.log("Starting wakeup music immediately")
             self._start_wakeup_music()
 
+    def _players_in_scope(self):
+        """The players this app actually STARTED (T-26).
+
+        The write path (ramp, fade-out, stop) used to iterate every
+        CONFIGURED player: the bedroom starts, the kitchen fails offline,
+        and the app still ramps the kitchen 0.0 -> 0.5 and media_stops it
+        at 07:10 -- hijacking a family member's 06:55 podcast if they
+        switched it on themselves. Fallback to the configured list only in
+        the is-playing-but-list-empty state, which should be unreachable
+        now that nothing clears the list mid-play.
+        """
+        if self.active_media_players:
+            return list(self.active_media_players)
+        if self.is_playing:
+            self.log("active_media_players empty while playing -- falling "
+                     "back to configured list", level="WARNING")
+            return list(self.media_players)
+        return []
+
     def _end_playback(self, reason, stop_media=True):
         """The ONE exit from the playing state (T-21).
 
@@ -599,7 +620,7 @@ class WakeupMusic(hass.Hass):
         for media_player in self.media_players:
             try:
                 state = self.get_state(media_player)
-                if state and state not in ['idle', 'off', 'unavailable']:
+                if ha_states.is_reporting(state) and state not in ('idle', 'off'):
                     self.call_service("media_player/media_stop", entity_id=media_player)
                     self.log(f"Stopped existing playback on {media_player}", level="INFO")
             except Exception as e:
@@ -1035,8 +1056,8 @@ class WakeupMusic(hass.Hass):
                     if current_volume > self.target_volume:
                         current_volume = self.target_volume
 
-                    # Set volume on all media players
-                    for media_player in self.media_players:
+                    # T-26: only the players this app started
+                    for media_player in self._players_in_scope():
                         try:
                             self.call_service(
                                 "media_player/volume_set",
@@ -1055,7 +1076,6 @@ class WakeupMusic(hass.Hass):
                     else:
                         self.current_volume_handle = None
                         self.error_state = False
-                        self._handle_playback_completion()
                         self.log(f"Volume ramp completed at {self.target_volume}", level="INFO")
                         # T-21: the stop timer was armed at playback start;
                         # arming it again here would double-schedule.
@@ -1212,8 +1232,8 @@ class WakeupMusic(hass.Hass):
                     if fadeout_volume < target_fadeout_volume:
                         fadeout_volume = target_fadeout_volume
 
-                    # Set volume on all media players
-                    for media_player in self.media_players:
+                    # T-26: only the players this app started
+                    for media_player in self._players_in_scope():
                         try:
                             self.call_service(
                                 "media_player/volume_set",
@@ -1240,7 +1260,7 @@ class WakeupMusic(hass.Hass):
 
                         # Stop playback immediately after fade-out completes
                         self.log("Stopping playback after fade-out completion", level="INFO")
-                        for media_player in self.media_players:
+                        for media_player in self._players_in_scope():
                             try:
                                 self.call_service("media_player/media_stop", entity_id=media_player)
                                 self.log(f"Stopped playback on {media_player}", level="INFO")
@@ -1291,7 +1311,7 @@ class WakeupMusic(hass.Hass):
             else:
                 self.log(f"Stopping playback after {duration_seconds:.0f} seconds ({duration_seconds / 60:.1f} minutes)", level="INFO")
 
-            for media_player in self.media_players:
+            for media_player in self._players_in_scope():
                 try:
                     self.call_service("media_player/media_stop", entity_id=media_player)
                     self.log(f"Stopped playback on {media_player}", level="INFO")
@@ -1312,32 +1332,6 @@ class WakeupMusic(hass.Hass):
             self.stop_playback_handle = None
             self.is_playing = False
             self.error_state = True
-
-    def _handle_playback_completion(self):
-        """Handle playback completion - monitor and log when playback ends."""
-        try:
-            # Monitor playback state for a short period to detect completion
-            def check_playback_state(kwargs):
-                try:
-                    all_stopped = True
-                    for media_player in self.active_media_players:
-                        state = self.get_state(media_player)
-                        if state not in ['idle', 'off', 'unavailable', 'paused']:
-                            all_stopped = False
-                            break
-
-                    if all_stopped and self.active_media_players:
-                        self.log("Playback completed on all media players", level="INFO")
-                        self.active_media_players = []
-                except Exception as e:
-                    error_line = traceback.extract_tb(e.__traceback__)[-1].lineno
-                    self.log(f"Error checking playback state at line {error_line}: {str(e)}", level="WARNING")
-
-            # Check playback state after a delay
-            self.run_in(check_playback_state, 5)
-        except Exception as e:
-            error_line = traceback.extract_tb(e.__traceback__)[-1].lineno
-            self.log(f"Error setting up playback completion handler at line {error_line}: {str(e)}", level="WARNING")
 
     def terminate(self):
         """Clean up resources when app is terminated.
