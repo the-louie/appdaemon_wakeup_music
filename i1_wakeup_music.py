@@ -110,6 +110,12 @@ class WakeupMusic(hass.Hass):
         self.ramp_steps = self._num("ramp_steps", 10, int)
         self.play_duration = self._num("play_duration", 1500, int)
         self.cal_name = self.args.get("calendar")
+        self.cal_entity = (
+            None if not self.cal_name
+            else self.cal_name if str(self.cal_name).startswith("calendar.")
+            else f"calendar.{self.cal_name}"
+        )
+        self._ambiguity_notified_on = None
         # T-23: fatal missing-entity checks are gated OFF by default because
         # Music Assistant is deliberately down while other problems are
         # debugged (measured 2026-09-07: both mass_voice entities 404, the
@@ -215,11 +221,20 @@ class WakeupMusic(hass.Hass):
             if self.use_music_assistant:
                 self.log("Auto-detected Music Assistant usage based on player types", level="INFO")
 
-        # Set up scheduling
+        # Set up scheduling (T-25):
+        # - check_calendar_exception FIRST, not setup_day_schedule -- the
+        #   calendar was never consulted at startup, so an AD restart at
+        #   06:50 on a holiday started the music anyway (A7 fail-open);
+        #   the check ends by calling setup_day_schedule itself.
+        # - run_daily UNCONDITIONALLY -- the copied-from-the-sibling code
+        #   added an `if self.cal_name` the sibling never had, and
+        #   setup_day_schedule's only recurring caller is this daily check:
+        #   with no calendar the app played its first day and never again
+        #   (A4), which is exactly what the committed config.example.yaml
+        #   (calendar commented out) shipped.
         self.log("WakeupMusic app initialized successfully", level="INFO")
-        self.run_in(self.setup_day_schedule, 0)
-        if self.cal_name:
-            self.run_daily(self.check_calendar_exception, "03:30:00")
+        self.run_in(self.check_calendar_exception, 0)
+        self.run_daily(self.check_calendar_exception, "03:30:00")
 
 
     def _get_config_list(self, key, default):
@@ -492,16 +507,45 @@ class WakeupMusic(hass.Hass):
         return False
 
     def check_calendar_exception(self, kwargs):
-        """Check calendar exception once at 03:30 and cache result"""
-        if not self.cal_name:
-            self.calendar_exception_cached = False
-        else:
-            # Handle both "calendar.xxx" and "xxx" formats
-            calendar_entity = self.cal_name if self.cal_name.startswith("calendar.") else f"calendar.{self.cal_name}"
-            self.calendar_exception_cached = self.get_state(calendar_entity) != "off"
+        """Check calendar exception (startup + daily 03:30) and cache it."""
+        self.calendar_exception_cached = self._read_calendar_exception()
         if self.calendar_exception_cached:
             self.log("Calendar exception active")
         self.setup_day_schedule()
+
+    def _read_calendar_exception(self):
+        """True only when the calendar literally reads 'on' (T-25/A7).
+
+        The old `!= "off"` failed CLOSED on breakage: a renamed, deleted or
+        momentarily unavailable calendar read None/'unavailable', counted as
+        an active exception, and silently disabled the alarm indefinitely.
+        Owner decision 2026-08-30 (shared with the sibling light app, T-33):
+        WAKE/PLAY ANYWAY, AND NOTIFY -- only the literal 'on' suppresses.
+        """
+        if not self.cal_entity:
+            return False
+        state = self.get_state(self.cal_entity)
+        if state == "on":
+            return True
+        if state != "off":
+            self.log(
+                f"calendar {self.cal_entity} reads {state!r} -- ambiguous, "
+                f"proceeding WITH the wakeup music (owner decision "
+                f"2026-08-30) and notifying", level="ERROR",
+            )
+            self._notify_calendar_ambiguity(state)
+        return False
+
+    def _notify_calendar_ambiguity(self, state):
+        """At most once per day; same posture as the light app."""
+        today = self.get_now().date()
+        if self._ambiguity_notified_on == today:
+            return
+        self._ambiguity_notified_on = today
+        self._notify(
+            "Väckningsmusiken: kalendern gick inte att läsa",
+            f"{self.cal_entity} är {state!r}. Musiken kör ändå (hellre en "
+            f"väckning för mycket än en missad skolmorgon).")
 
     def get_today_schedule(self, now: datetime = None) -> Optional[Dict]:
         """Get today's schedule times as datetime objects"""
