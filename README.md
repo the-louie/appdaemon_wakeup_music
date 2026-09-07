@@ -8,8 +8,9 @@ AppDaemon app that automatically plays music at scheduled wakeup times in Home A
 - **Calendar Integration**: Respects calendar exceptions to skip wakeup music on special days
 - **Efficient Performance**: Only active during scheduled wakeup windows
 - Plays music on multiple media players simultaneously
-- Gradual volume ramping (fade-in) for gentle wakeup
-- Comprehensive error handling and logging
+- Gradual volume ramping (fade-in) for gentle wakeup, and a volume fade-out over the last minute before the scheduled stop
+- Stops whatever is already playing on the configured players when the wakeup session starts
+- Fail-loud error handling: configuration errors raise at startup, every service call's result is checked, and a session that cannot start sends a phone notification instead of failing silently
 - Supports multiple music sources: Spotify, YouTube Music, URLs, and local library
 - **Music Assistant Integration**: Full support for [Music Assistant](https://www.music-assistant.io/) for authenticated music service playback, unified library management, and advanced playback features
 
@@ -82,7 +83,11 @@ i1_wakeup_music:
 
 #### Optional Parameters
 
-- **calendar** (string, optional): Calendar entity for exceptions. Set to null/None if no calendar exceptions needed. Calendar is checked once daily at 03:30 AM
+- **calendar** (string, optional): Calendar entity for exceptions. Checked at startup and daily at 03:30; only a literal `on` state suppresses playback. If the calendar is unreadable or ambiguous the app **fails open** (music plays) and sends a once-per-day notification. Omit if not needed
+- **strict_entities** (boolean, default: false): When true, a configured media player that does not exist in Home Assistant is treated as a configuration error and the app refuses to start. Default false so an integration outage (e.g. Music Assistant down) degrades instead of failing
+- **notify_targets** (list, default: `[mobile_app_pixel_9_pro]`): `notify/` targets for failure notifications
+- **notification_channel** (string, default: `watchdog_alerts`): Android notification channel. Must already exist on the phone -- Android silently discards notifications sent to a channel the app has never created
+- **notification_priority** (string, default: `high`)
 - **initial_volume** (float, default: 0.1): Starting volume when music begins (0.0 to 1.0)
 - **target_volume** (float, default: 0.5): Final volume after ramping completes (0.0 to 1.0)
 - **ramp_duration** (int, default: 300): Duration of volume ramp in seconds
@@ -104,7 +109,7 @@ These parameters enable [Music Assistant](https://www.music-assistant.io/) integ
   - `replace_next`: Replace everything after current track
   - `add`: Add to end of queue
 - **radio_mode** (boolean, default: false): Enable radio mode to auto-generate a playlist based on the selection. Only available with certain music providers (e.g., Spotify)
-- **media_type** (string, optional): Type of content to play. Options: `artist`, `album`, `track`, `playlist`, `radio`. Auto-determined if omitted
+- **media_type** (string, optional): Type of content to play on the Music Assistant path. Options: `artist`, `album`, `track`, `playlist`, `radio`. Auto-determined if omitted; ignored for standard players
 
 **Music Assistant Benefits:**
 - **Authenticated Access**: Full access to premium music services (Spotify, Tidal, Qobuz, etc.) without ads
@@ -151,9 +156,11 @@ For detailed setup instructions, see the [Music Assistant documentation](https:/
 3. If current time is before the scheduled start time, music playback is scheduled for the start time
 4. If current time is at or after the scheduled start time, music playback starts immediately
 5. Music starts at `initial_volume` on all configured media players
-6. Volume gradually increases to `target_volume` over `ramp_duration` seconds
-7. Music stops at the scheduled `turnoff` time (if specified) or after `play_duration` seconds
-8. The app prevents multiple simultaneous wakeup music sessions
+6. Anything already playing on the configured players is stopped first, and each player's current volume is saved for restoration afterwards
+7. Volume gradually increases to `target_volume` over `ramp_duration` seconds
+8. One minute before the scheduled stop, volume fades back down; at the stop time playback ends and the saved volumes are restored
+9. The app prevents multiple simultaneous wakeup music sessions
+10. If no configured player is usable at start time, the session aborts and a notification is sent
 
 ## Troubleshooting
 
@@ -198,9 +205,8 @@ For detailed setup instructions, see the [Music Assistant documentation](https:/
    - Track names work with Music Assistant (MA will search)
 
 6. **Check AppDaemon logs**
-   - Look for `[WEBSOCKET]` and `[MASS]` log entries showing the service call
-   - Check for `NotImplementedError` or authentication errors
-   - Verify the websocket payload being sent matches expected format
+   - A rejected service call is logged as an ERROR naming the player and the reason, and the session aborts
+   - A player that is configured but missing logs "not registered -- check config"; one that exists but is down logs "registered but unavailable -- integration down"
 
 7. **Verify configuration**
    - If player detection isn't working, explicitly set `use_music_assistant: true`
@@ -235,9 +241,7 @@ For authenticated Spotify playback (Premium accounts), Music Assistant is requir
    - Entity IDs may vary: `media_player.mass_*`, `media_player.ma_*`, or other patterns
 
 5. **Check AppDaemon logs**
-   - Look for `[WEBSOCKET]` logs showing the `music_assistant/play_media` service call
-   - Check for authentication errors or `NotImplementedError`
-   - Verify the websocket payload includes correct `media_id` in URI format
+   - The `music_assistant/play_media` call's result is verified; a rejection is logged as an ERROR with the reason and the session aborts
 
 For Spotify provider setup, see [Music Assistant Spotify documentation](https://www.music-assistant.io/music-providers/spotify/).
 
@@ -247,7 +251,7 @@ For Spotify provider setup, see [Music Assistant Spotify documentation](https://
 2. Verify the YouTube Music integration is properly configured and authenticated in Home Assistant (see Authentication Setup section)
 3. Check that the YouTube Music URL format is correct (see Configuration Parameters section)
 4. Verify the playlist/album/track exists and is accessible
-5. Check AppDaemon logs for YouTube Music-specific error messages
+5. Check AppDaemon logs for rejected `play_media` calls (logged as ERROR with the reason)
 
 ### YouTube Music Authentication Setup
 
@@ -291,7 +295,7 @@ If you encounter authentication errors:
 2. Check integration logs for authentication errors
 3. For Music Assistant: Verify cookies are current and correctly formatted
 4. For ytube_music_player: Verify OAuth credentials are valid and not expired
-5. Check AppDaemon logs for authentication error messages (they will reference this troubleshooting section)
+5. Check AppDaemon logs for playback errors (authentication failures surface as rejected `play_media` calls)
 6. Ensure you have YouTube Music Premium or a valid authenticated account (required for Music Assistant)
 
 ### Volume ramping doesn't work
@@ -302,7 +306,7 @@ If you encounter authentication errors:
 
 ### Wrong timing
 
-- Verify time format is HH:MM (e.g., "6:20" not "06:20:00")
+- Times must be **quoted** two-part strings: `"6:20"` or `"06:20"`. Seconds are rejected (`"06:20:00"` raises at startup), and an unquoted `6:20` is not a string in YAML -- both are configuration errors the app refuses to start on
 - Check day names are lowercase (monday, tuesday, etc.)
 - Ensure `active` is set to `true` for desired days
 - Check that current time is within the scheduled window

@@ -1,14 +1,21 @@
 # AppDaemon Configuration for Wakeup Music App
 # This file configures the WakeupMusic app to play music at scheduled wakeup times
-# This is an example configuration file - copy to config.yaml and customize with your own values
+# This is an example configuration file - copy to config.yaml and customize with your own values.
+# DEPLOYMENT NOTE (T-29): the live app currently loads THIS file
+# (/conf/apps/appdaemon_wakeup_music/config.example.yaml), so until the
+# operator copies it to config.yaml and repoints the app, editing this
+# file changes production behaviour. It is kept identical to the
+# deployed config on purpose.
 
 i1_wakeup_music:
   module: i1_wakeup_music
   class: WakeupMusic
 
-  # Calendar entity for exceptions (optional)
-  # Set to null/None if no calendar exceptions needed
-  # calendar: "calendar.school_holidays"
+  # Calendar entity for exceptions (optional). Checked at startup and
+  # daily at 03:30; only a literal "on" suppresses playback -- an
+  # unreadable/ambiguous calendar FAILS OPEN (music plays) and sends a
+  # once-per-day notification. Omit entirely if not wanted.
+  calendar: vaknalampa_undantag
 
   # List of media player entities to play music on
   media_players:
@@ -93,3 +100,14 @@ i1_wakeup_music:
 
   # Duration to continue playing after ramp completes (in seconds, 0 = play until manually stopped)
   play_duration: 900
+
+  # ---- Failure handling (optional; defaults shown) ----
+  # strict_entities: false   # true = a missing media_player entity is a config
+  #                          # error and the app refuses to start. Kept false while
+  #                          # Music Assistant is down; flip to true when MA returns.
+  # notify_targets:          # phones to notify when playback cannot start or the
+  #   - mobile_app_pixel_9_pro   # calendar is unreadable
+  # notification_channel: watchdog_alerts  # Android channel; must already exist on
+  #                          # the phone -- notifications to a NEW channel are
+  #                          # silently discarded
+  # notification_priority: high

@@ -914,6 +914,8 @@ class WakeupMusic(hass.Hass):
                     }
                     if self.radio_mode:
                         service_params["radio_mode"] = True
+                    if self.media_type:
+                        service_params["media_type"] = self.media_type
                     if self.music_assistant_config_entry_id:
                         service_params["config_entry_id"] = self.music_assistant_config_entry_id
 
