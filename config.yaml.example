@@ -1,11 +1,10 @@
 # AppDaemon Configuration for Wakeup Music App
 # This file configures the WakeupMusic app to play music at scheduled wakeup times
-# This is an example configuration file - copy to config.yaml and customize with your own values.
-# DEPLOYMENT NOTE (T-29): the live app currently loads THIS file
-# (/conf/apps/appdaemon_wakeup_music/config.example.yaml), so until the
-# operator copies it to config.yaml and repoints the app, editing this
-# file changes production behaviour. It is kept identical to the
-# deployed config on purpose.
+# This is an example configuration file - copy to config.yaml and customize.
+# T-29 (resolved 2026-09-07): renamed from config.example.yaml to
+# config.yaml.example so AppDaemon no longer parses it as an app definition
+# -- the .yaml suffix was why the deployment could run off an "example".
+# The live app runs from config.yaml (gitignored); this file is documentation.
 
 i1_wakeup_music:
   module: i1_wakeup_music

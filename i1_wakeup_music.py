@@ -228,7 +228,7 @@ class WakeupMusic(hass.Hass):
         #   added an `if self.cal_name` the sibling never had, and
         #   setup_day_schedule's only recurring caller is this daily check:
         #   with no calendar the app played its first day and never again
-        #   (A4), which is exactly what the committed config.example.yaml
+        #   (A4), which is exactly what the committed config example
         #   (calendar commented out) shipped.
         self.log("WakeupMusic app initialized successfully", level="INFO")
         self.run_in(self.check_calendar_exception, 0)
