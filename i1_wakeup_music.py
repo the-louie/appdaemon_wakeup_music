@@ -1,6 +1,7 @@
 import appdaemon.plugins.hass.hassapi as hass
 import traceback
 import json
+import time
 from datetime import datetime
 from typing import Dict, Optional
 
@@ -370,84 +371,6 @@ class WakeupMusic(hass.Hass):
         # Other formats (YouTube Music, HTTP/HTTPS, library://) are passed as-is
         return media_source
 
-    def _play_music_assistant(self, media_player):
-        """
-        Start music playback on a Music Assistant player using music_assistant.play_media action.
-
-        Args:
-            media_player (str): The media player entity ID
-
-        Returns:
-            bool: True if playback started successfully, False otherwise
-        """
-        max_retries = 2
-        retry_count = 0
-
-        while retry_count <= max_retries:
-            try:
-                # Set initial volume
-                self.call_service(
-                    "media_player/volume_set",
-                    entity_id=media_player,
-                    volume_level=self.initial_volume
-                )
-
-                # Normalize media source for MA
-                normalized_source = self._normalize_media_source_for_ma(self.music_source)
-                self.log(f"Normalized media source for MA: '{normalized_source}' (original: '{self.music_source}')", level="INFO")
-
-                # Use media_player.play_media service with MA-compatible URI format
-                # Music Assistant players support media_player.play_media with MA URIs (spotify://, library://, etc.)
-                # This is the standard, implemented way to play media on MA players
-                self.log(f"Calling media_player/play_media service for Music Assistant player with media_content_id: '{normalized_source}'", level="INFO")
-
-                # Call standard media_player.play_media service with MA-compatible URI
-                self.call_service(
-                    "media_player/play_media",
-                    entity_id=media_player,
-                    media_content_id=normalized_source,
-                    media_content_type="music"
-                )
-
-                self.log(f"Started Music Assistant playback on {media_player}", level="INFO")
-                return True
-
-            except Exception as e:
-                retry_count += 1
-                error_line = traceback.extract_tb(e.__traceback__)[-1].lineno
-                error_msg = str(e).lower()
-                error_type = type(e).__name__
-
-                self.log(f"Music Assistant service call error (attempt {retry_count}/{max_retries + 1}): {error_type}: {str(e)}", level="WARNING")
-                self.log(f"Error occurred at line {error_line}", level="WARNING")
-
-                # MA-specific error detection
-                if "authentication" in error_msg or "unauthorized" in error_msg:
-                    msg = (f"Music Assistant authentication error on {media_player} at line "
-                           f"{error_line}: {str(e)}. Ensure Music Assistant integration is "
-                           f"properly configured and music services are authenticated. See "
-                           f"https://www.music-assistant.io/ for setup instructions.")
-                elif "radio mode" in error_msg and ("not available" in error_msg or "not supported" in error_msg):
-                    msg = (f"Radio mode not available for this media source on {media_player} at line "
-                           f"{error_line}: {str(e)}. Radio mode is only available with certain "
-                           f"music providers. Disable radio_mode or use a supported provider.")
-                elif "not found" in error_msg or "unavailable" in error_msg:
-                    msg = (f"Music Assistant content unavailable on {media_player} at line "
-                           f"{error_line}: {str(e)}. Check if the media source exists and is "
-                           f"accessible in Music Assistant.")
-                else:
-                    msg = (f"Music Assistant playback error on {media_player} at line "
-                           f"{error_line}: {error_type}: {str(e)}")
-
-                if retry_count <= max_retries:
-                    self.log(f"{msg}, retrying...", level="WARNING")
-                else:
-                    self.log(msg, level="ERROR")
-                    self.log(traceback.format_exc(), level="ERROR")
-                    return False
-
-        return False
-
     def _is_youtube_music_url(self, url):
         """
         Check if a URL is a YouTube Music URL.
@@ -773,18 +696,14 @@ class WakeupMusic(hass.Hass):
                         self.log(f"✓ Verified playback started on {media_player} (state: {state})", level="INFO")
                         return True
 
-                    # For Music Assistant players, be more lenient
-                    # If service call succeeded, trust it even if state hasn't updated yet
-                    # Only fail if player is definitively in a stopped/error state
-                    if is_ma_player:
-                        stopped_states = ['idle', 'off', 'unavailable', 'unknown']
-                        if state not in stopped_states:
-                            self.log(f"✓ Music Assistant player {media_player} in state '{state}' - assuming playback started (service call succeeded, not in stopped states: {stopped_states})", level="INFO")
-                            return True
-                        else:
-                            self.log(f"✗ Music Assistant player {media_player} in stopped state '{state}' (stopped states: {stopped_states})", level="WARNING")
-                    else:
-                        self.log(f"✗ Standard player {media_player} not in playing state (state: '{state}', expected: ['playing', 'buffering', 'loading'])", level="WARNING")
+                    # T-20/F12: the MA-lenient branch (any state outside
+                    # idle/off/unavailable/unknown "counted as playing" --
+                    # including paused and standby) is gone: the service
+                    # result is now the authoritative success signal, so
+                    # verification can afford to be strict.
+                    self.log(f"✗ {media_player} not in a playing state "
+                             f"(state: '{state}', is_ma={is_ma_player})",
+                             level="WARNING")
 
                 except Exception as e:
                     error_line = traceback.extract_tb(e.__traceback__)[-1].lineno
@@ -808,9 +727,44 @@ class WakeupMusic(hass.Hass):
             error_line = traceback.extract_tb(e.__traceback__)[-1].lineno
             self.log(f"Error verifying playback at line {error_line}: {str(e)}", level="ERROR")
             self.log(traceback.format_exc(), level="ERROR")
-            # Assume success if we can't verify (better than failing)
-            self.log("Assuming playback success due to verification error", level="WARNING")
-            return True
+            # T-20/F12: an unverifiable claim is NOT a success. The old
+            # code returned True here ("better than failing") -- which is
+            # how a silent morning reports itself as a working one.
+            return False
+
+    def _service_result_ok(self, result, what):
+        """The truth about a call_service call (T-20).
+
+        AppDaemon 4.5.x NEVER raises on an HA-side failure: call_service
+        returns a dict {"success": bool, "ad_status": "OK"|"TIMEOUT"|...},
+        and on rejection HA's own {"success": false, "error": {...}} comes
+        back in that dict. Three failure shapes, none an exception:
+        - None: the hass_check decorator swallowed the call because the HA
+          plugin is disconnected (the old code read that as success);
+        - ad_status != "OK": AppDaemon-side timeout;
+        - success is not True: HA rejected the call (the expired-Spotify-
+          token morning: the app used to log a success and ramp a silent
+          speaker for 15 minutes).
+        NB return_response is unrelated to success -- never gate on it.
+        """
+        if result is None:
+            self.log(f"{what}: no result -- HA plugin disconnected "
+                     f"(hass_check swallowed the call)", level="ERROR")
+            return False
+        if not isinstance(result, dict):
+            self.log(f"{what}: unexpected result {result!r}", level="ERROR")
+            return False
+        if result.get("ad_status") != "OK":
+            self.log(f"{what}: AppDaemon status "
+                     f"{result.get('ad_status')!r} (timeout?)", level="ERROR")
+            return False
+        if result.get("success") is not True:
+            err = result.get("error") or {}
+            self.log(f"{what}: HA rejected the call -- "
+                     f"code={err.get('code')!r} "
+                     f"message={err.get('message')!r}", level="ERROR")
+            return False
+        return True
 
     def _play_music_on_player(self, media_player):
         """
@@ -934,14 +888,12 @@ class WakeupMusic(hass.Hass):
 
                     self.log(f"[MASS] Calling music_assistant/play_media for MASS player with URI: '{ma_source}'", level="INFO")
 
-                    try:
-                        result = self.call_service("music_assistant/play_media", **service_params)
-                        self.log(f"[MASS] Service call completed. Result: {result}", level="INFO")
-                        self.log(f"[WEBSOCKET] MASS call successful, result: {result}", level="INFO")
-                    except Exception as service_error:
-                        self.log(f"[MASS] Service call raised exception immediately: {type(service_error).__name__}: {str(service_error)}", level="ERROR")
-                        self.log(f"[MASS] Service call traceback:\n{traceback.format_exc()}", level="ERROR")
-                        raise
+                    result = self.call_service(
+                        "music_assistant/play_media", **service_params)
+                    if not self._service_result_ok(
+                            result, f"music_assistant/play_media on {media_player}"):
+                        raise RuntimeError("service call failed (see above)")
+                    self.log(f"[MASS] Service call succeeded. Result: {result}", level="INFO")
                 else:
                     # Use standard media_player/play_media for non-MASS players
                     # Convert to Spotify URLs for universal compatibility
@@ -974,14 +926,12 @@ class WakeupMusic(hass.Hass):
 
                     self.log(f"Calling media_player/play_media with media_content_id: '{normalized_source}'", level="INFO")
 
-                    try:
-                        result = self.call_service("media_player/play_media", **service_params)
-                        self.log(f"[Standard] Service call completed. Result: {result}", level="INFO")
-                        self.log(f"[WEBSOCKET] Standard call successful, result: {result}", level="INFO")
-                    except Exception as service_error:
-                        self.log(f"[Standard] Service call raised exception immediately: {type(service_error).__name__}: {str(service_error)}", level="ERROR")
-                        self.log(f"[Standard] Service call traceback:\n{traceback.format_exc()}", level="ERROR")
-                        raise
+                    result = self.call_service(
+                        "media_player/play_media", **service_params)
+                    if not self._service_result_ok(
+                            result, f"media_player/play_media on {media_player}"):
+                        raise RuntimeError("service call failed (see above)")
+                    self.log(f"[Standard] Service call succeeded. Result: {result}", level="INFO")
 
                 if is_ma_player:
                     self.log(f"Started Music Assistant playback on {media_player}", level="INFO")
@@ -992,141 +942,22 @@ class WakeupMusic(hass.Hass):
                 return True
 
             except Exception as e:
+                # T-20: the ~130-line MASS/YouTube error classifier and the
+                # [WEBSOCKET ERROR] payload reconstruction that lived here
+                # were unreachable for their intended purpose -- call_service
+                # never raises on HA-side failures; the result dict (checked
+                # above) is the authoritative signal. What CAN raise here is
+                # our own RuntimeError from that check, or a programming
+                # error, and both get the same honest treatment.
                 retry_count += 1
                 error_line = traceback.extract_tb(e.__traceback__)[-1].lineno
-                error_msg = str(e).lower()
-                error_type = type(e).__name__
-
-                # Detailed websocket error logging
-                self.log(f"[WEBSOCKET ERROR] Exception caught in _play_music_on_player", level="ERROR")
-                self.log(f"[WEBSOCKET ERROR] Player: {media_player}", level="ERROR")
-                self.log(f"[WEBSOCKET ERROR] Is MASS player: {is_ma_player}", level="ERROR")
-                self.log(f"[WEBSOCKET ERROR] Error type: {error_type}", level="ERROR")
-                self.log(f"[WEBSOCKET ERROR] Error message: {str(e)}", level="ERROR")
-                self.log(f"[WEBSOCKET ERROR] Error at line: {error_line}", level="ERROR")
-                self.log(f"[WEBSOCKET ERROR] Retry attempt: {retry_count}/{max_retries + 1}", level="ERROR")
-
-                # Log what was actually sent over websocket
-                if is_ma_player:
-                    ma_source = self.music_source
-                    # Reconstruct the normalization to show what was sent
-                    if "spotify:playlist:" in ma_source:
-                        ma_source = ma_source.replace("spotify:playlist:", "spotify://playlist/")
-                    elif "spotify:track:" in ma_source:
-                        ma_source = ma_source.replace("spotify:track:", "spotify://track/")
-                    elif "spotify:album:" in ma_source:
-                        ma_source = ma_source.replace("spotify:album:", "spotify://album/")
-                    elif "spotify:artist:" in ma_source:
-                        ma_source = ma_source.replace("spotify:artist:", "spotify://artist/")
-                    elif "spotify://playlist:" in ma_source:
-                        ma_source = ma_source.replace("spotify://playlist:", "spotify://playlist/")
-                    elif "spotify://track:" in ma_source:
-                        ma_source = ma_source.replace("spotify://track:", "spotify://track/")
-                    elif "spotify://album:" in ma_source:
-                        ma_source = ma_source.replace("spotify://album:", "spotify://album/")
-                    elif "spotify://artist:" in ma_source:
-                        ma_source = ma_source.replace("spotify://artist:", "spotify://artist/")
-                    elif ma_source.startswith("https://open.spotify.com/"):
-                        if "/playlist/" in ma_source:
-                            playlist_id = ma_source.split("/playlist/")[1].split("?")[0]
-                            ma_source = f"spotify://playlist/{playlist_id}"
-                        elif "/track/" in ma_source:
-                            track_id = ma_source.split("/track/")[1].split("?")[0]
-                            ma_source = f"spotify://track/{track_id}"
-                        elif "/album/" in ma_source:
-                            album_id = ma_source.split("/album/")[1].split("?")[0]
-                            ma_source = f"spotify://album/{album_id}"
-                        elif "/artist/" in ma_source:
-                            artist_id = ma_source.split("/artist/")[1].split("?")[0]
-                            ma_source = f"spotify://artist/{artist_id}"
-
-                    error_service_params = {
-                        "entity_id": media_player,
-                        "media_id": ma_source,
-                        "enqueue": self.enqueue
-                    }
-                    if self.radio_mode:
-                        error_service_params["radio_mode"] = True
-                    if self.music_assistant_config_entry_id:
-                        error_service_params["config_entry_id"] = self.music_assistant_config_entry_id
-
-                    error_websocket_payload = {
-                        "type": "call_service",
-                        "domain": "music_assistant",
-                        "service": "play_media",
-                        "service_data": error_service_params
-                    }
-                    self.log(f"[WEBSOCKET ERROR] Original source: '{self.music_source}'", level="ERROR")
-                    self.log(f"[WEBSOCKET ERROR] Normalized URI sent: '{ma_source}'", level="ERROR")
-                    self.log(f"[WEBSOCKET ERROR] Service called: music_assistant/play_media", level="ERROR")
-                    self.log(f"[WEBSOCKET ERROR] Exact payload sent: {json.dumps(error_websocket_payload, indent=2)}", level="ERROR")
-                else:
-                    normalized = self._normalize_media_source_for_ma(self.music_source)
-                    error_service_params = {
-                        "entity_id": media_player,
-                        "media_content_id": normalized,
-                        "media_content_type": "music"
-                    }
-                    error_websocket_payload = {
-                        "type": "call_service",
-                        "domain": "media_player",
-                        "service": "play_media",
-                        "service_data": error_service_params
-                    }
-                    self.log(f"[WEBSOCKET ERROR] Original source: '{self.music_source}'", level="ERROR")
-                    self.log(f"[WEBSOCKET ERROR] Normalized source: '{normalized}'", level="ERROR")
-                    self.log(f"[WEBSOCKET ERROR] Service called: media_player/play_media", level="ERROR")
-                    self.log(f"[WEBSOCKET ERROR] Exact payload sent: {json.dumps(error_websocket_payload, indent=2)}", level="ERROR")
-
-                self.log(f"[WEBSOCKET ERROR] Full traceback:\n{traceback.format_exc()}", level="ERROR")
-
-                # Check for MASS-specific error patterns
-                if is_ma_player:
-                    if error_type == "NotImplementedError" or "not implemented" in error_msg:
-                        msg = (f"Music Assistant service not implemented on {media_player} at line "
-                               f"{error_line}: {str(e)}. Ensure you're using the correct MASS entity "
-                               f"(e.g., media_player.xxx_mass) and that Music Assistant integration "
-                               f"is properly configured.")
-                    elif "authentication" in error_msg or "unauthorized" in error_msg:
-                        msg = (f"Music Assistant authentication error on {media_player} at line "
-                               f"{error_line}: {str(e)}. Ensure Music Assistant integration is "
-                               f"properly configured and music services are authenticated. See "
-                               f"https://www.music-assistant.io/ for setup instructions.")
-                    elif "not found" in error_msg or "unavailable" in error_msg:
-                        msg = (f"Music Assistant content unavailable on {media_player} at line "
-                               f"{error_line}: {str(e)}. Check if the media source exists and is "
-                               f"accessible in Music Assistant.")
-                    else:
-                        msg = (f"Music Assistant playback error on {media_player} at line "
-                               f"{error_line}: {str(e)}")
-                # Check for YouTube Music-specific error patterns
-                elif is_youtube_music:
-                    if ("authentication" in error_msg or "unauthorized" in error_msg or
-                            "token" in error_msg and ("expired" in error_msg or "invalid" in error_msg) or
-                            "login" in error_msg and ("required" in error_msg or "failed" in error_msg)):
-                        msg = (f"YouTube Music authentication error on {media_player} at line "
-                               f"{error_line}: {str(e)}. Ensure YouTube Music integration is "
-                               f"properly configured and authenticated in Home Assistant. See "
-                               f"README.md for authentication setup instructions.")
-                    elif "not found" in error_msg or "unavailable" in error_msg:
-                        msg = (f"YouTube Music content unavailable on {media_player} at line "
-                               f"{error_line}: {str(e)}. Check if the playlist/album/track "
-                               f"exists and is accessible.")
-                    elif "not supported" in error_msg or "unsupported" in error_msg:
-                        msg = (f"YouTube Music not supported on {media_player} at line "
-                               f"{error_line}: {str(e)}. Ensure the media player has YouTube "
-                               f"Music support (e.g., ytube_music_player or Music Assistant).")
-                    else:
-                        msg = (f"YouTube Music playback error on {media_player} at line "
-                               f"{error_line}: {str(e)}")
-                else:
-                    msg = (f"Error playing music on {media_player} at line {error_line}: "
-                           f"{str(e)}")
-
+                msg = (f"playback attempt on {media_player} failed at line "
+                       f"{error_line}: {type(e).__name__}: {e}")
                 if retry_count <= max_retries:
-                    self.log(f"{msg}, retrying...", level="WARNING")
-                    # Note: Actual retry happens in next loop iteration
-                    # For async retry, would need to schedule callback
+                    backoff = 2 * retry_count
+                    self.log(f"{msg} -- retrying in {backoff}s "
+                             f"({retry_count}/{max_retries})", level="WARNING")
+                    time.sleep(backoff)
                 else:
                     self.log(msg, level="ERROR")
                     return False
