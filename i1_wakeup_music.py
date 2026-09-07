@@ -4,7 +4,7 @@ import json
 import time
 
 import ha_states
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, Optional
 
 
@@ -97,11 +97,13 @@ class WakeupMusic(hass.Hass):
                 if not (0 <= h < 24 and 0 <= m < 60):
                     raise ValueError(f"{day}: {key} {v!r} is out of range")
                 parsed[key] = h * 60 + m
-            if parsed["turnoff"] <= parsed["start"]:
+            if parsed["turnoff"] == parsed["start"]:
                 raise ValueError(
-                    f"{day}: turnoff ({cfg['turnoff']}) must be after start "
-                    f"({cfg['start']}) -- out of order, no stop timer is "
-                    f"ever created and the music plays on")
+                    f"{day}: turnoff equals start ({cfg['start']}) -- a "
+                    f"zero-length (or ambiguous 24h) window")
+            # turnoff < start is a CROSS-MIDNIGHT window (T-27/A10): the
+            # schedule builder wraps turnoff to the next day, and the
+            # wrapped window is by construction under 24h.
 
         self.music_source = self.args.get("music_source", "")
         self.initial_volume = self._num("initial_volume", 0.1, float)
@@ -569,6 +571,14 @@ class WakeupMusic(hass.Hass):
                 turnoff_str = day_config.get("turnoff")
                 hour, minute = map(int, turnoff_str.split(":"))
                 times["turnoff"] = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                # T-27/A10: a turnoff at or before start means "tomorrow" --
+                # start 22:00 / turnoff 00:30 used to compute a negative
+                # delay and stop after one second of music. Known limit,
+                # documented: a restart AFTER midnight inside a crossed
+                # window does not resume (yesterday's schedule is not
+                # consulted).
+                if times["turnoff"] <= times["start"]:
+                    times["turnoff"] += timedelta(days=1)
             return times
         except (ValueError, AttributeError):
             self.log(f"Error parsing time format for {dayname}", level="ERROR")
@@ -593,7 +603,10 @@ class WakeupMusic(hass.Hass):
         turnoff_time = schedule.get('turnoff')
 
         if now < start_time:
-            delay = (start_time - now).total_seconds()
+            # Epoch difference, not aware-datetime subtraction: same-zone
+            # aware subtraction is wall-clock arithmetic and lies across
+            # the DST fold (T-07 convention).
+            delay = start_time.timestamp() - now.timestamp()
             self.log(f"Scheduling music start in {delay:.0f} seconds")
             self.active_timer = self.run_in(self._start_wakeup_music, delay)
         elif turnoff_time and now >= turnoff_time:
@@ -1270,8 +1283,9 @@ class WakeupMusic(hass.Hass):
             fadeout_steps = 15
 
             if turnoff_time:
-                # Use turnoff_time from schedule if provided
-                delay = (turnoff_time - now).total_seconds()
+                # Use turnoff_time from schedule if provided (epoch diff,
+                # T-07 convention)
+                delay = turnoff_time.timestamp() - now.timestamp()
                 if delay > fadeout_duration:
                     # Schedule fade-out 1 minute before turnoff
                     fadeout_delay = delay - fadeout_duration
