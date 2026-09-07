@@ -483,6 +483,42 @@ class WakeupMusic(hass.Hass):
             self.log("Starting wakeup music immediately")
             self._start_wakeup_music()
 
+    def _end_playback(self, reason, stop_media=True):
+        """The ONE exit from the playing state (T-21).
+
+        The app used to have more abort routes than restore routes: six
+        reachable paths started playback and abandoned it with no stop
+        timer, no volume restore -- and two of them discarded
+        original_volumes under a comment claiming "we never changed them"
+        (false: the volume is set to initial_volume before every play
+        attempt). Any day that aborted left the speakers at initial_volume,
+        and the next day's store recorded THAT as original -- with the live
+        initial_volume of 0.0 the ratchet ends at a permanently muted
+        kitchen speaker that stops answering voice queries. Every exit now
+        funnels through here.
+        """
+        self.log(f"Ending playback: {reason}", level="INFO")
+        for attr in ("current_volume_handle", "fadeout_volume_handle",
+                     "stop_playback_handle"):
+            handle = getattr(self, attr, None)
+            if handle:
+                try:
+                    self.cancel_timer(handle, silent=True)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        if stop_media:
+            for media_player in self.active_media_players:
+                try:
+                    self.call_service("media_player/media_stop",
+                                      entity_id=media_player)
+                except Exception as e:
+                    self.log(f"media_stop on {media_player} failed: {e}",
+                             level="WARNING")
+        self._restore_original_volumes()
+        self.active_media_players = []
+        self.is_playing = False
+
     def _start_wakeup_music(self, kwargs=None):
         """Start wakeup music playback on all configured media players."""
         # Atomic check-and-set to prevent race conditions
@@ -535,25 +571,28 @@ class WakeupMusic(hass.Hass):
 
             # Only start ramping if at least one player started successfully
             if playback_success:
-                # Verify playback actually started (with delay to allow state transition)
-                # Music Assistant players may need a moment to transition to playing state
+                # T-21: the stop timer arms at PLAYBACK START, not at ramp
+                # completion -- it must exist even if the ramp never
+                # finishes. A stop that cannot be armed is a hard abort.
+                if not self._schedule_playback_stop(turnoff_time=turnoff_time):
+                    self.error_state = True
+                    self._end_playback("stop timer failed to arm")
+                    return
                 self.log("Scheduling playback verification in 2 seconds...", level="INFO")
                 self.run_in(self._verify_and_start_ramp, 2, turnoff_time=turnoff_time)
             else:
                 self.log("No media players started successfully, aborting wakeup music", level="ERROR")
                 self.error_state = True
-                self.is_playing = False
-                # Clear stored volumes since playback never started (we never changed them)
-                self.original_volumes = {}
+                # T-21: restore, don't discard -- volume_set already ran on
+                # every play attempt, so "we never changed them" was false.
+                self._end_playback("no players started", stop_media=False)
 
         except Exception as e:
             error_line = traceback.extract_tb(e.__traceback__)[-1].lineno
             self.log(f"Error starting wakeup music at line {error_line}: {str(e)}", level="ERROR")
             self.log(traceback.format_exc(), level="ERROR")
             self.error_state = True
-            self.is_playing = False
-            # Clear stored volumes since playback failed to start (we never changed them)
-            self.original_volumes = {}
+            self._end_playback("exception during start")
 
     def _stop_existing_playback(self):
         """Stop any existing playback on configured media players."""
@@ -642,7 +681,7 @@ class WakeupMusic(hass.Hass):
             self.log(f"Error in verify and start ramp at line {error_line}: {str(e)}", level="ERROR")
             self.log(traceback.format_exc(), level="ERROR")
             self.error_state = True
-            self.is_playing = False
+            self._end_playback("exception during verification")
 
     def _verify_and_start_ramp_retry(self, kwargs):
         """
@@ -661,13 +700,13 @@ class WakeupMusic(hass.Hass):
             else:
                 self.log("Playback verification failed after retries, aborting", level="ERROR")
                 self.error_state = True
-                self.is_playing = False
+                self._end_playback("verification failed after retries")
         except Exception as e:
             error_line = traceback.extract_tb(e.__traceback__)[-1].lineno
             self.log(f"Error in verify and start ramp retry at line {error_line}: {str(e)}", level="ERROR")
             self.log(traceback.format_exc(), level="ERROR")
             self.error_state = True
-            self.is_playing = False
+            self._end_playback("exception during verification retry")
 
     def _verify_playback_started(self):
         """
@@ -1018,15 +1057,14 @@ class WakeupMusic(hass.Hass):
                         self.error_state = False
                         self._handle_playback_completion()
                         self.log(f"Volume ramp completed at {self.target_volume}", level="INFO")
-                        # Schedule playback stop
-                        self._schedule_playback_stop(turnoff_time=turnoff_time)
+                        # T-21: the stop timer was armed at playback start;
+                        # arming it again here would double-schedule.
 
                 except Exception as e:
                     error_line = traceback.extract_tb(e.__traceback__)[-1].lineno
                     self.log(f"Error in volume ramp step at line {error_line}: {str(e)}", level="ERROR")
-                    self.current_volume_handle = None
-                    self.is_playing = False
                     self.error_state = True
+                    self._end_playback("exception in ramp step")
 
             # Start first ramp step
             self.current_volume_handle = self.run_in(ramp_step, step_duration)
@@ -1037,11 +1075,14 @@ class WakeupMusic(hass.Hass):
         except Exception as e:
             error_line = traceback.extract_tb(e.__traceback__)[-1].lineno
             self.log(f"Error starting volume ramp at line {error_line}: {str(e)}", level="ERROR")
-            self.is_playing = False
             self.error_state = True
+            self._end_playback("exception starting ramp")
 
     def _schedule_playback_stop(self, turnoff_time=None):
-        """Schedule playback to stop after play_duration seconds or at turnoff_time."""
+        """Schedule playback to stop after play_duration seconds or at
+        turnoff_time. Returns True when a stop is armed (T-21: the caller
+        aborts playback when it is not -- an unarmed stop timer means music
+        that never ends)."""
         try:
             now = self.get_now()
             fadeout_duration = 60  # 1 minute fade-out
@@ -1103,9 +1144,13 @@ class WakeupMusic(hass.Hass):
                     stop_reason="play_duration"
                 )
                 self.log(f"Scheduled playback stop in {self.play_duration} seconds ({self.play_duration / 60:.1f} minutes)", level="INFO")
+            return True
         except Exception as e:
             error_line = traceback.extract_tb(e.__traceback__)[-1].lineno
-            self.log(f"Error scheduling playback stop at line {error_line}: {str(e)}", level="WARNING")
+            # T-21: a stop timer that failed to arm is not a warning.
+            self.log(f"Error scheduling playback stop at line {error_line}: "
+                     f"{str(e)}", level="ERROR")
+            return False
 
     def _start_volume_fadeout(self, kwargs=None):
         """Start gradual volume decrease (fade-out) from current volume to 0.01."""
@@ -1295,8 +1340,17 @@ class WakeupMusic(hass.Hass):
             self.log(f"Error setting up playback completion handler at line {error_line}: {str(e)}", level="WARNING")
 
     def terminate(self):
-        """Clean up resources when app is terminated."""
+        """Clean up resources when app is terminated.
+
+        T-21: a reload mid-playback used to cancel every timer and walk
+        away -- music playing with nothing left to stop it, and the real
+        volumes gone with the process. Fully exception-guarded: an
+        exception here blocks the reload.
+        """
         try:
+            if getattr(self, "is_playing", False):
+                self._end_playback("app terminating")
+
             if self.current_volume_handle:
                 self.cancel_timer(self.current_volume_handle)
                 self.current_volume_handle = None
