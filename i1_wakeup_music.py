@@ -1031,9 +1031,22 @@ class WakeupMusic(hass.Hass):
             if self.current_volume_handle:
                 self.cancel_timer(self.current_volume_handle)
 
+            # T-22/A9: clamp the ramp to the time actually remaining --
+            # a late start (AD restart at 07:02 in a 06:40-07:10 window)
+            # used to run the full ramp_duration and overshoot turnoff by
+            # seven minutes at full volume.
+            effective_ramp = self.ramp_duration
+            if turnoff_time is not None:
+                remaining = turnoff_time.timestamp() - time.time()
+                if remaining < self.ramp_duration:
+                    effective_ramp = max(remaining, 10.0)
+                    self.log(f"Clamping ramp to {effective_ramp:.0f}s -- "
+                             f"turnoff is closer than ramp_duration",
+                             level="WARNING")
+
             # Calculate volume increment per step
             volume_diff = self.target_volume - self.initial_volume
-            step_duration = self.ramp_duration / self.ramp_steps
+            step_duration = effective_ramp / self.ramp_steps
             volume_increment = volume_diff / self.ramp_steps
 
             # Validate step_duration is reasonable (at least 0.1 seconds)
@@ -1183,21 +1196,40 @@ class WakeupMusic(hass.Hass):
             if self.fadeout_volume_handle:
                 self.cancel_timer(self.fadeout_volume_handle)
 
-            # Get current volume from one of the media players
+            # T-22/F11: read the start volume from a player this app is
+            # actually driving; falling back silently to target_volume
+            # produced an audible spike at 07:09 when the ramp had only
+            # reached 0.2 and player 0 was unreadable.
             current_volume = self.target_volume
-            try:
-                # Try to get actual current volume from first media player
-                state = self.get_state(self.media_players[0], attribute="all")
-                if state and isinstance(state, dict):
-                    attributes = state.get("attributes", {})
-                    volume_level = attributes.get("volume_level")
+            scope = self._players_in_scope()
+            probe = scope[0] if scope else None
+            if probe:
+                try:
+                    state = self.get_state(probe, attribute="all")
+                    volume_level = (state.get("attributes", {})
+                                    .get("volume_level")
+                                    if isinstance(state, dict) else None)
                     if volume_level is not None:
                         current_volume = float(volume_level)
-            except Exception:
-                # Fall back to target_volume if we can't get current volume
-                pass
+                    else:
+                        self.log(f"fade-out start volume unreadable from "
+                                 f"{probe}; using target_volume "
+                                 f"{self.target_volume}", level="WARNING")
+                except Exception as e:
+                    self.log(f"fade-out start volume read failed on "
+                             f"{probe}: {e}; using target_volume",
+                             level="WARNING")
 
-            fadeout_duration = 60  # 1 minute
+            # T-22/A5: derive the fade-out length from the time actually
+            # remaining (the end_time kwarg was passed and ignored; the
+            # hardcoded 60 made the last step land exactly ON the stop --
+            # if the stop won the race it restored volumes and the last
+            # fade step then wrote 0.01 over them, permanently).
+            fadeout_duration = 60.0
+            end_time = kwargs.get("end_time")
+            if end_time is not None:
+                remaining = end_time.timestamp() - time.time()
+                fadeout_duration = max(min(remaining - 2.0, 60.0), 5.0)
             fadeout_steps = kwargs.get("fadeout_steps", 15) if kwargs else 15
             target_fadeout_volume = 0.01  # Very low volume
 
@@ -1225,6 +1257,12 @@ class WakeupMusic(hass.Hass):
             def fadeout_step(kwargs):
                 nonlocal fadeout_volume, step
                 try:
+                    # T-22: same guard the scheduled stop has -- if the
+                    # stop already ran, a late fade step must not write
+                    # 0.01 over the restored volumes.
+                    if not self.is_playing:
+                        self.fadeout_volume_handle = None
+                        return
                     step += 1
                     fadeout_volume -= volume_decrement
 
@@ -1252,30 +1290,11 @@ class WakeupMusic(hass.Hass):
                     else:
                         self.fadeout_volume_handle = None
                         self.log(f"Volume fade-out completed at {fadeout_volume:.3f}", level="INFO")
-
-                        # Cancel scheduled stop timer if it exists (fade-out completes before scheduled stop)
-                        if self.stop_playback_handle:
-                            self.cancel_timer(self.stop_playback_handle)
-                            self.stop_playback_handle = None
-
-                        # Stop playback immediately after fade-out completes
-                        self.log("Stopping playback after fade-out completion", level="INFO")
-                        for media_player in self._players_in_scope():
-                            try:
-                                self.call_service("media_player/media_stop", entity_id=media_player)
-                                self.log(f"Stopped playback on {media_player}", level="INFO")
-                            except Exception as e:
-                                error_line = traceback.extract_tb(e.__traceback__)[-1].lineno
-                                self.log(f"Error stopping playback on {media_player} at line {error_line}: {str(e)}", level="WARNING")
-
-                        # Restore original volumes after playback stops
-                        self._restore_original_volumes()
-
-                        # Update state tracking
-                        self.stop_playback_handle = None
-                        self.is_playing = False
                         self.error_state = False
-                        self.active_media_players = []
+                        # T-21/T-22: one exit for everything -- cancels the
+                        # scheduled stop, media_stops the scope, restores
+                        # volumes, clears state.
+                        self._end_playback("fade-out complete")
 
                 except Exception as e:
                     error_line = traceback.extract_tb(e.__traceback__)[-1].lineno
@@ -1302,6 +1321,13 @@ class WakeupMusic(hass.Hass):
                 self.stop_playback_handle = None
                 return
 
+            # T-22: the stop and the fade-out are mutually exclusive from
+            # here on -- a still-scheduled fade step must not fire after
+            # the volumes are restored.
+            if self.fadeout_volume_handle:
+                self.cancel_timer(self.fadeout_volume_handle, silent=True)
+                self.fadeout_volume_handle = None
+
             # Get duration from kwargs if provided, otherwise use play_duration
             duration_seconds = kwargs.get("duration_seconds", self.play_duration) if kwargs else self.play_duration
             stop_reason = kwargs.get("stop_reason", "play_duration") if kwargs else "play_duration"
@@ -1311,21 +1337,8 @@ class WakeupMusic(hass.Hass):
             else:
                 self.log(f"Stopping playback after {duration_seconds:.0f} seconds ({duration_seconds / 60:.1f} minutes)", level="INFO")
 
-            for media_player in self._players_in_scope():
-                try:
-                    self.call_service("media_player/media_stop", entity_id=media_player)
-                    self.log(f"Stopped playback on {media_player}", level="INFO")
-                except Exception as e:
-                    error_line = traceback.extract_tb(e.__traceback__)[-1].lineno
-                    self.log(f"Error stopping playback on {media_player} at line {error_line}: {str(e)}", level="WARNING")
-
-            # Restore original volumes after playback stops
-            self._restore_original_volumes()
-
-            self.stop_playback_handle = None
-            self.is_playing = False
             self.error_state = False
-            self.active_media_players = []
+            self._end_playback(f"scheduled stop ({stop_reason})")
         except Exception as e:
             error_line = traceback.extract_tb(e.__traceback__)[-1].lineno
             self.log(f"Error in playback stop handler at line {error_line}: {str(e)}", level="ERROR")
