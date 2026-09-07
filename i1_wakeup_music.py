@@ -110,6 +110,23 @@ class WakeupMusic(hass.Hass):
         self.ramp_steps = self._num("ramp_steps", 10, int)
         self.play_duration = self._num("play_duration", 1500, int)
         self.cal_name = self.args.get("calendar")
+        # T-23: fatal missing-entity checks are gated OFF by default because
+        # Music Assistant is deliberately down while other problems are
+        # debugged (measured 2026-09-07: both mass_voice entities 404, the
+        # music_assistant domain unregistered). Flip strict_entities: true
+        # once MA is back, and a typo in media_players becomes a failed app
+        # at load (D1) instead of a silent morning.
+        self.strict_entities = bool(self.args.get("strict_entities", False))
+        # Notification plumbing (T-23): a wakeup alarm that did not fire is
+        # exactly the case nobody reads a log for. Same target + channel as
+        # the watchdog and wakeup_light (T-52: a new Android channel would
+        # be silently discarded until created on the phone).
+        self.notify_targets = self.args.get(
+            "notify_targets", ["mobile_app_pixel_9_pro"])
+        self.notification_channel = self.args.get(
+            "notification_channel", "watchdog_alerts")
+        self.notification_priority = self.args.get(
+            "notification_priority", "high")
 
 
         # Music Assistant configuration parameters
@@ -216,15 +233,73 @@ class WakeupMusic(hass.Hass):
             return default if value is None else [str(value)]
 
     def _validate_entities(self):
-        """Validate that all configured entities exist in Home Assistant."""
-        for entity_id in self.media_players:
+        """Validate configured entities (T-23/F13).
+
+        strict_entities: true -> a missing entity is a config error and the
+        app REFUSES TO LOAD (D1; the watchdog reports failed apps). Default
+        false while Music Assistant is deliberately down: warn now, re-check
+        once after 60 s so a boot-order race does not cry wolf, ERROR if
+        still missing.
+        """
+        missing = [e for e in self.media_players if self.get_state(e) is None]
+        if not missing:
+            return
+        if self.strict_entities:
+            raise ValueError(
+                f"media_players not registered in Home Assistant: {missing} "
+                f"-- check the config (strict_entities is on)")
+        self.log(f"media_players not registered (tolerated, "
+                 f"strict_entities off): {missing} -- re-checking in 60s",
+                 level="WARNING")
+        self.run_in(self._recheck_entities, 60)
+
+    def _recheck_entities(self, kwargs):
+        missing = [e for e in self.media_players if self.get_state(e) is None]
+        if missing:
+            self.log(f"media_players STILL not registered after 60s: "
+                     f"{missing} -- a typo here means a silent morning; "
+                     f"an intentionally-down integration means this is "
+                     f"expected", level="ERROR")
+
+    def _notification_data(self):
+        """Companion-app data block (T-52): without a channel the phone's
+        disabled default channel discards the notification silently."""
+        if not self.notification_channel:
+            return {}
+        return {"channel": self.notification_channel,
+                "priority": self.notification_priority, "ttl": 0}
+
+    def _notify(self, title, message):
+        for target in self.notify_targets:
             try:
-                state = self.get_state(entity_id)
-                if state is None:
-                    self.log(f"Entity {entity_id} not found in Home Assistant", level="WARNING")
+                self.call_service(f"notify/{target}", title=title,
+                                  message=message,
+                                  data=self._notification_data())
             except Exception as e:
-                error_line = traceback.extract_tb(e.__traceback__)[-1].lineno
-                self.log(f"Error validating entity {entity_id} at line {error_line}: {str(e)}", level="WARNING")
+                self.log(f"notification to {target} failed: {e}",
+                         level="ERROR")
+
+    def _ma_domain_registered(self):
+        try:
+            return any((svc.get("domain") == "music_assistant")
+                       for svc in (self.list_services() or []))
+        except Exception as e:
+            self.log(f"list_services failed: {e}", level="WARNING")
+            return True  # do not block playback on an introspection failure
+
+    def _player_usable(self, media_player):
+        """(usable, reason). Distinguishes the two failure kinds (T-23):
+        not registered at all -> config problem; registered but
+        unavailable -> integration down."""
+        state = self.get_state(media_player)
+        if state is None:
+            return False, "not registered in HA -- check config"
+        if not ha_states.is_reporting(state):
+            return False, f"registered but {state!r} -- integration down"
+        if (self._is_music_assistant_player(media_player)
+                and not self._ma_domain_registered()):
+            return False, "music_assistant domain not registered"
+        return True, ""
 
     def _check_youtube_music_authentication(self, media_player):
         """
@@ -565,6 +640,27 @@ class WakeupMusic(hass.Hass):
             schedule = self.get_today_schedule()
             turnoff_time = schedule.get('turnoff') if schedule else None
 
+            # T-23: usable players only, decided BEFORE any volume write.
+            usable = []
+            for media_player in self.media_players:
+                ok, reason = self._player_usable(media_player)
+                if ok:
+                    usable.append(media_player)
+                else:
+                    self.log(f"skipping {media_player}: {reason}",
+                             level="WARNING")
+            if not usable:
+                self.log("No usable media players -- the wakeup alarm will "
+                         "NOT fire", level="ERROR")
+                self._notify(
+                    "Väckningsmusiken startade inte",
+                    "Ingen av spelarna gick att använda -- "
+                    + "; ".join(f"{mp}: {self._player_usable(mp)[1]}"
+                                for mp in self.media_players))
+                self.error_state = True
+                self.is_playing = False
+                return
+
             # Stop any existing playback on media players
             self._stop_existing_playback()
 
@@ -573,9 +669,9 @@ class WakeupMusic(hass.Hass):
 
             # Track successful playback starts
             playback_success = False
-            self.log(f"Attempting to start playback on {len(self.media_players)} media player(s): {self.media_players}", level="INFO")
+            self.log(f"Attempting to start playback on {len(usable)} usable media player(s): {usable}", level="INFO")
 
-            for media_player in self.media_players:
+            for media_player in usable:
                 self.log(f"Starting playback on {media_player}...", level="INFO")
                 self.log(f"ABOUT TO CALL _play_music_on_player for {media_player}", level="INFO")
                 result = self._play_music_on_player(media_player)
@@ -849,6 +945,14 @@ class WakeupMusic(hass.Hass):
             self.log(f"[WEBSOCKET] ERROR in entry code: {entry_error}", level="ERROR")
             self.log(traceback.format_exc(), level="ERROR")
             raise
+
+        # T-23 belt: state can change between the start-time filter and
+        # this call -- never write a volume to an unusable player.
+        ok, reason = self._player_usable(media_player)
+        if not ok:
+            self.log(f"not playing on {media_player}: {reason}",
+                     level="WARNING")
+            return False
 
         max_retries = 2
         retry_count = 0
