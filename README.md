@@ -507,4 +507,4 @@ i1_wakeup_music:
 
 ## License
 
-Proprietary - All rights reserved
+BSD 2-Clause. See [LICENSE](LICENSE).
