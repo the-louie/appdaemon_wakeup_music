@@ -144,9 +144,11 @@ class WakeupMusic(hass.Hass):
         # the watchdog and wakeup_light (T-52: a new Android channel would
         # be silently discarded until created on the phone).
         targets = self.args.get("notify_targets") or []
-        self.notify_targets = [targets] if isinstance(targets, str) else targets
-        if not isinstance(self.notify_targets, list) or not all(t and isinstance(t, str) for t in self.notify_targets):
-            raise ValueError(f"notify_targets must be a list of notify services, got {targets!r}")
+        given = [targets] if isinstance(targets, str) else targets
+        self.notify_targets = [t for t in given if t and isinstance(t, str)] if isinstance(given, list) else []
+        if self.notify_targets != given:  # not a reason to stop: an alarm that wakes nobody is worse
+            self.log(f"notify_targets must be a list of notify services, got {targets!r}: "
+                     f"only {self.notify_targets} are told", level="ERROR")
         if not self.notify_targets:
             self.log("notify_targets is not set: nobody is told when the music can't start or the "
                      "calendar can't be read. The alarm runs as usual.", level="ERROR")
