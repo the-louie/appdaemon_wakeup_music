@@ -4,6 +4,13 @@ import json
 import time
 
 import ha_states
+# The presence gate. A missing file must not stop the alarm from loading: the
+# notice is then sent without the gate.
+try:
+    import irisone_bus
+    import notification_policy as policy
+except ImportError:
+    irisone_bus = policy = None
 from datetime import datetime, timedelta
 from typing import Dict, Optional
 
@@ -282,8 +289,23 @@ class WakeupMusic(hass.Hass):
         return {"channel": self.notification_channel,
                 "priority": self.notification_priority, "ttl": 0}
 
-    def _notify(self, title, message):
+    def _gate_urgent(self, kind, target):
+        """State URGENT and count it. Never raises: the notice must go out."""
+        try:
+            in_home, _ = irisone_bus.presence_for_target(
+                self.get_state(irisone_bus.DOMAIN), target, time.time())
+            _, reason = policy.should_notify(policy.URGENT, in_home)
+            self.fire_event(irisone_bus.GATE_EVENT, **irisone_bus.gate_event(
+                self.name, kind, target, policy.URGENT, True, reason))
+        except Exception as e:
+            self.log(f"[presence] gate/counter unavailable, sending anyway: {e}",
+                     level="WARNING")
+
+    def _notify(self, kind, title, message):
+        """Both messages say that the alarm may fail, so they are URGENT: they
+        go to every target, at home or not."""
         for target in self.notify_targets:
+            self._gate_urgent(kind, target)
             try:
                 self.call_service(f"notify/{target}", title=title,
                                   message=message,
@@ -453,6 +475,7 @@ class WakeupMusic(hass.Hass):
             return
         self._ambiguity_notified_on = today
         self._notify(
+            "calendar_ambiguous",
             "Väckningsmusiken: kalendern gick inte att läsa",
             f"{self.cal_entity} är {state!r}. Musiken kör ändå (hellre en "
             f"väckning för mycket än en missad skolmorgon).")
@@ -618,6 +641,7 @@ class WakeupMusic(hass.Hass):
                 self.log("No usable media players -- the wakeup alarm will "
                          "NOT fire", level="ERROR")
                 self._notify(
+                    "no_usable_player",
                     "Väckningsmusiken startade inte",
                     "Ingen av spelarna gick att använda -- "
                     + "; ".join(f"{mp}: {self._player_usable(mp)[1]}"
