@@ -289,7 +289,7 @@ class WakeupMusic(hass.Hass):
         return {"channel": self.notification_channel,
                 "priority": self.notification_priority, "ttl": 0}
 
-    def _gate_urgent(self, kind, target):
+    def _gate_urgent(self, kind: str, target: str) -> None:
         """State URGENT and count it. Never raises: the notice must go out."""
         try:
             in_home, _ = irisone_bus.presence_for_target(
@@ -301,7 +301,7 @@ class WakeupMusic(hass.Hass):
             self.log(f"[presence] gate/counter unavailable, sending anyway: {e}",
                      level="WARNING")
 
-    def _notify(self, kind, title, message):
+    def _notify(self, kind: str, title: str, message: str) -> None:
         """Both messages say that the alarm may fail, so they are URGENT: they
         go to every target, at home or not."""
         for target in self.notify_targets:
