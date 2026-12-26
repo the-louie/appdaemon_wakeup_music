@@ -140,11 +140,14 @@ class WakeupMusic(hass.Hass):
         # at load (D1) instead of a silent morning.
         self.strict_entities = bool(self.args.get("strict_entities", False))
         # Notification plumbing (T-23): a wakeup alarm that did not fire is
-        # exactly the case nobody reads a log for. Same target + channel as
+        # exactly the case nobody reads a log for. Same channel as
         # the watchdog and wakeup_light (T-52: a new Android channel would
         # be silently discarded until created on the phone).
-        self.notify_targets = self.args.get(
-            "notify_targets", ["mobile_app_pixel_9_pro"])
+        targets = self.args.get("notify_targets") or []
+        self.notify_targets = [targets] if isinstance(targets, str) else list(targets)
+        if not self.notify_targets:
+            self.log("notify_targets is not set: nobody is told when the music can't start or the "
+                     "calendar can't be read. The alarm runs as usual.", level="ERROR")
         self.notification_channel = self.args.get(
             "notification_channel", "watchdog_alerts")
         self.notification_priority = self.args.get(

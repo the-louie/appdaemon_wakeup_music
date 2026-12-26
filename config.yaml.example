@@ -105,7 +105,7 @@ i1_wakeup_music:
   #                          # error and the app refuses to start. Kept false while
   #                          # Music Assistant is down; flip to true when MA returns.
   # notify_targets:          # phones to notify when playback cannot start or the
-  #   - mobile_app_pixel_9_pro   # calendar is unreadable
+  #   - mobile_app_phone       # calendar is unreadable. Not set: only an error in the log
   # notification_channel: watchdog_alerts  # Android channel; must already exist on
   #                          # the phone -- notifications to a NEW channel are
   #                          # silently discarded

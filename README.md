@@ -85,7 +85,7 @@ i1_wakeup_music:
 
 - **calendar** (string, optional): Calendar entity for exceptions. Checked at startup and daily at 03:30; only a literal `on` state suppresses playback. If the calendar is unreadable or ambiguous the app **fails open** (music plays) and sends a once-per-day notification. Omit if not needed
 - **strict_entities** (boolean, default: false): When true, a configured media player that does not exist in Home Assistant is treated as a configuration error and the app refuses to start. Default false so an integration outage (e.g. Music Assistant down) degrades instead of failing
-- **notify_targets** (list, default: `[mobile_app_pixel_9_pro]`): `notify/` targets for failure notifications
+- **notify_targets** (list, default: none): `notify/` targets for failure notifications, for example `[mobile_app_phone]`. Without it nobody is told, and the app logs an error at start
 - **notification_channel** (string, default: `watchdog_alerts`): Android notification channel. Must already exist on the phone -- Android silently discards notifications sent to a channel the app has never created
 - **notification_priority** (string, default: `high`)
 - **initial_volume** (float, default: 0.1): Starting volume when music begins (0.0 to 1.0)
